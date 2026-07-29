@@ -1,0 +1,18 @@
+# Credentials — never commit
+.env
+.env.*
+!.env.example
+*.key
+probe_results.json
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Ingest cache and derived data (see BUILD_SPEC.md §4.2)
+cache/
+data/
+*.sqlite
+*.duckdb
