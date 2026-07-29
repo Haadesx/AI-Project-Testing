@@ -32,6 +32,20 @@ specific page of a specific *version*. An unanchored sentence does not survive t
 | Hearing audio | Deferred. The schema seam exists (§2.9), the pipeline does not (§4.3). |
 | Generative drafting | No producing comment letters or rule text. Retrieval and attribution only. |
 
+### How much to trust the numbers in this document
+
+Every external claim here — rate limits, vector counts, quantization losses, API behaviors — was
+checked against sources rather than written from memory, and several first-draft assumptions were
+wrong and have been corrected in place. But the review ran in an environment whose egress policy
+blocked direct access to primary sources (`regulations.gov`, `federalregister.gov`,
+`clinicaltrials.gov`, arXiv, vendor docs), so findings were triangulated from search results and
+reachable third-party sources instead.
+
+Practical reading: claims with a **⚠️** are ones where the evidence is circumstantial or the absence
+of a feature could not be conclusively proven. **Phase 0 of §7 exists to close exactly those.**
+Treat the specific numbers as good enough to design against and worth confirming before they become
+load-bearing in code.
+
 ### The invariant
 
 > **Citations bind to a version, never to a document.**
@@ -65,30 +79,78 @@ Stable identity across every version. One row per logical document, created once
 
 | Column | Type | Notes |
 |---|---|---|
-| `document_id` | text PK | Federal Register document number, or regulations.gov `documentId`. |
+| `object_id` | text PK | regulations.gov's internal `objectId`. **Not `documentId`** — see the warning below. |
+| `document_id` | text | regulations.gov `documentId`. Indexed, **not unique**. |
+| `fr_doc_num` | text nullable | Federal Register document number. The 1:1 crosswalk between the two corpora. |
+| `rin` | text nullable | Regulation Identifier Number — proceeding-level, shared across an NPRM and its final rule. Lives on the *docket* in the API; denormalized here. |
 | `agency` | text | Normalized agency code. |
-| `docket_id` | text | Groups NPRM, final rule, comments, supporting material. |
+| `docket_id` | text | Groups related filings — but see §2.3, this is **not** a reliable proceeding key. |
 | `doc_type` | enum | `nprm` \| `final_rule` \| `notice` \| `comment` \| `supporting`. |
+| `withdrawn` | bool | Source-declared status. A withdrawn document stays indexed but is no longer live. |
 | `title` | text | As of first observation; version-specific titles live on the version. |
 | `first_published` | date | |
+
+> ⚠️ **`documentId` is not a primary key.** The regulations.gov backend can hold multiple documents
+> sharing one `documentId` — which is why the API's own comment filtering keys on `objectId`
+> instead. Using `documentId` as a dedup key is a latent correctness bug. Identity is `object_id`;
+> content-addressing (§2.2) is the second line of defence.
 
 ### 2.2 `document_version`
 
 **Append-only. Never updated.** One row per distinct observed content hash.
 
+This table models **in-place revision of a single document** — the "Version withdrawn and replaced
+with corrected version" case, which agencies do use. It does **not** model the NPRM → final rule
+relationship; that is a different relation entirely (§2.3).
+
 | Column | Type | Notes |
 |---|---|---|
-| `version_id` | text PK | `{document_id}@{content_sha256[:12]}`. Content-addressed, so re-fetching identical bytes is a no-op. |
-| `document_id` | text FK → `document` | |
+| `version_id` | text PK | `{object_id}@{content_sha256[:12]}`. Content-addressed, so re-fetching identical bytes is a no-op. |
+| `object_id` | text FK → `document` | |
 | `retrieved_at` | timestamptz | When *we* saw it, distinct from when it was published. |
 | `published_at` | date | Source-declared publication/effective date. |
+| `last_modified_at` | timestamptz | Source-declared `lastModifiedDate`, **normalized to UTC on ingest** (§4.2). |
 | `content_sha256` | text | Of the raw fetched bytes, pre-parse. |
 | `source_url` | text | |
-| `etag` | text nullable | Stored for conditional GET (§4.2). |
-| `supersedes_version_id` | text FK → `document_version`, nullable | Forms the version chain. Null for the first observed version. |
+| `supersedes_version_id` | text FK → `document_version`, nullable | Previous content hash for **this same document**. Null for the first observed version. |
+
+There is no version or revision number anywhere in the source API. `lastModifiedDate` is a polling
+cursor, not a semantic counter. **Content hashing is the only reliable way to detect that a
+re-fetched document actually changed** — it is load-bearing, not an optimization.
 
 `published_at` and `retrieved_at` are deliberately separate. "As of March 2024" questions resolve
 against `published_at`; reproducibility and cache invalidation work off `retrieved_at`.
+
+### 2.3 `rulemaking` and `document_relation`
+
+**The correction that matters most.** An NPRM and its final rule are *separate documents with
+separate IDs* in both corpora — never two versions of one document. There is no
+supersedes/derives-from pointer in either API. Worse, they are not reliably even in the same
+docket: agencies sometimes open a new docket for the final rule, so "same `docket_id`" is an unsafe
+proceeding heuristic.
+
+The link therefore has to be **constructed**, from a RIN join plus the `fr_doc_num` ↔ Federal
+Register `document_number` crosswalk. Model it as a graph, not a chain:
+
+`rulemaking` — the proceeding.
+
+| Column | Type | Notes |
+|---|---|---|
+| `rin` | text PK | The proceeding identifier. |
+| `agency` | text | |
+| `title` | text | |
+
+`document_relation` — typed edges between documents.
+
+| Column | Type | Notes |
+|---|---|---|
+| `from_object_id`, `to_object_id` | text FK → `document` | |
+| `relation` | enum | `finalizes` (final rule → its NPRM) \| `corrects` \| `withdraws` \| `comments_on` \| `supports`. |
+| `confidence` | float | Inferred edges are not facts. A RIN-only join is weaker than an `fr_doc_num` match; the reader surfaces this. |
+| `evidence` | text | Which join produced the edge — auditable rather than magic. |
+
+`confidence` exists because these edges are **derived, not declared**. An answer that traverses a
+low-confidence edge should say so rather than presenting an inferred lineage as source-stated fact.
 
 ### 2.3 `page`
 
@@ -274,6 +336,20 @@ RRF across both retrievers, `k = 60`.
 Keeping this a protocol means §7's build order can ship the text path first and let the eval decide
 whether the multi-vector path earns its storage cost, rather than that being a design bet.
 
+**Store choice: Qdrant.** Its Query API `prefetch` + `query` is a one-to-one match for §4.1's
+two-stage design — cheap pooled/binary first stage then exact MaxSim rerank, in a single server-side
+call with no orchestration code — and asymmetric binary-doc/float-query scoring is a documented,
+ColPali-demonstrated pattern there. Vespa is the stronger engine at genuine scale (phased ranking is
+its design center) and is the right choice if the target is billions of pages, at the cost of a
+steeper operational learning curve.
+
+> ⚠️ **Plain pgvector cannot do this.** It has no MaxSim or multi-vector operator at any version.
+> Staying in Postgres requires the separate **VectorChord** extension, which is younger and
+> smaller-community than the alternatives. Elasticsearch's `rank_vectors` does support late
+> interaction, but its managed BBQ quantization does **not** apply to that field type — binary
+> encoding there is manual. §2.7's "same store" phrasing means the relational tables and BM25 sit
+> together; the multi-vector index is a separate concern and need not be the same engine.
+
 ### 3.4 `Reader` (fan-out)
 
 - **In:** one candidate page (raster + blocks), one sub-question.
@@ -319,41 +395,70 @@ unmeasured. Its output feeds `citation_precision` (§5).
 
 ### 4.1 Multi-vector storage blowup
 
-**The problem, in numbers.** A ColPali-style page encoder emits ~1030 patch vectors per page at 128
-dims. At float32:
+**Pin the model first — the vector count is not a family constant.** ColPali resizes every page to
+448×448, giving a **fixed** 32×32 = 1024 patches + 6 instruction tokens = **1030 vectors/page at 128
+dims**. ColQwen2/2.5 uses native dynamic resolution: the count **varies per page**, capped at 768
+(typically ~700). A storage plan built on a fixed 1030 silently breaks if the model is swapped.
+**This spec targets ColPali v1.3** (MIT). If ColQwen is substituted, the tables below must be
+recomputed against a per-page distribution rather than a constant.
+
+*Licensing note:* the current ViDoRe leaders (NVIDIA Nemotron ColEmbed, llama-nemoretriever-colembed)
+are **non-commercial**. The commercially usable options are ColPali v1.3 (MIT), ColQwen2-v1.0
+(Apache-2.0), ColQwen2.5-v0.2 (MIT), and Ops-Colqwen3-4B (Apache-2.0).
+
+**The problem, in numbers.**
 
 ```
 float32, full   1030 × 128 × 4 bytes  = 527,360 B/page  (527 KB)
-binary,  full   1030 × 128 / 8 bytes  =  16,480 B/page  (16.5 KB)   32×
-binary,  pooled   32 × 128 / 8 bytes  =     512 B/page  (0.5 KB)  1030×
+binary,  full   1030 × 128 / 8 bytes  =  16,480 B/page  (16.5 KB)    32×
+binary,  pooled     38 × 128 / 8 bytes =     608 B/page  (0.6 KB)   867×
 ```
 
 Totals, decimal units throughout:
 
-| Corpus size | float32, full | binary, full | binary, pooled (32 vec) |
+| Corpus size | float32, full | binary, full | binary, pooled (38 vec) |
 |---:|---:|---:|---:|
-| 10k pages | 5.3 GB | 165 MB | 5.1 MB |
-| 100k pages | 52.7 GB | 1.65 GB | 51 MB |
-| 1M pages | 527 GB | 16.5 GB | 512 MB |
+| 10k pages | 5.27 GB | 165 MB | 6.1 MB |
+| 100k pages | 52.7 GB | 1.65 GB | 61 MB |
+| 1M pages | 527 GB | 16.5 GB | 608 MB |
 
 **Mechanism — binary quantization plus two-stage retrieval, from day one.**
 
 1. **Binary quantization** at 1 bit/dim: `1030 × 128 / 8 = 16.5 KB/page`. **32× reduction.** Hamming
    distance on packed bits is a `popcount`, so first-stage scoring gets faster as well as smaller.
-2. **Hierarchical mean-pooling** to ~32 vectors/page (pool by block region, falling back to a 4×8
-   grid where block detection fails). Stored as a second `page_embedding` row with
-   `pooling_level = 'pooled'`. **~32× further reduction** for the first-stage index, and ~1030×
-   below the float32 baseline.
-3. **Two-stage retrieval.** Pooled binary index over all in-scope pages → top-200. Full binary
-   multi-vector late-interaction (MaxSim) rerank over those 200 only → top-20. The expensive
-   representation is only ever touched for 200 pages, never the corpus.
-4. **Float32 is never persisted.** Quantize at write time. There is no "we'll optimize later" state
-   where the store is 30× too large.
+2. **Row-wise mean pooling** to **38 vectors/page** — mean-pool each of the 32 patch rows, keep the
+   6 instruction tokens. Stored as a second `page_embedding` row with `pooling_level = 'pooled'`.
+   **27× further reduction**, 867× below the float32 baseline. Published ColPali-specific result:
+   **nDCG@20 0.952, Recall@20 0.917** as a first-stage generator. **Max pooling was tested and
+   rejected** — it lost accuracy without a speed gain, so mean is not an arbitrary choice.
+   *Fixed-grid rather than layout-block pooling on purpose:* the grid result is the one with
+   production evidence behind it. Layout-aware pooling is a live research direction and a plausible
+   upgrade, not a v1 prerequisite.
+3. **Two-stage retrieval, asymmetric.** Pooled binary index over all in-scope pages → top-200. Full
+   late-interaction (MaxSim) rerank over those 200 only → top-20. **Queries stay float; only
+   documents are binarized.** The expensive representation is only ever touched for 200 pages.
+4. **Float32 document vectors are never persisted.** Quantize at write time.
 
-**Accepted cost.** Binary quantization loses roughly 2–5% nDCG@10 versus float32 in published
-ColBERT-family results; the pooled first stage adds recall loss bounded by the 200-candidate depth.
-Both are measured directly by `retrieval_recall@k` (§5) against the float32 baseline on the
-eval set — if the loss exceeds 5 points, the fix is raising first-stage depth, not un-quantizing.
+**Accepted cost — and the mode matters more than the number.** On the published ColPali/DocVQA
+benchmark:
+
+| Scoring mode | nDCG@5 | vs. float baseline |
+|---|---:|---:|
+| float query · float doc | 52.37 | — |
+| float query · **binary** doc (what this spec does) | 51.64 | **−1.4%** |
+| binary query · binary doc | 49.48 | −5.5% |
+| binary→binary retrieve, float→binary rerank top-20 | 51.70 | −1.3% |
+
+Symmetric binary-binary costs ~4× more quality than the asymmetric form for no storage gain on the
+document side. **Never ship binary-binary scoring without a rescore stage.** Measured directly by
+`retrieval_recall@k` (§5) against a float32 baseline; if loss exceeds 5 points the fix is raising
+first-stage depth, not un-quantizing.
+
+**Embedding cost is a real constraint, not a footnote.** ColPali is a 3B-parameter VLM forward pass
+per page. On an NVIDIA L4, ~0.39 s/page → a 10k-page corpus embeds in **~65 minutes**. CPU-only is
+very likely impractical at any real corpus size. Phase 6 (§7) therefore has a **hardware
+precondition**, not just a code one — on a CPU-only host it cannot be built as specified, which is
+another reason the eval harness lands first.
 
 **Escape hatch.** `Retriever` being a protocol (§3.3) means if the visual path does not beat
 `HybridTextRetriever` by enough to justify even 16.5 GB at 1M pages, it is deleted without touching
@@ -361,28 +466,47 @@ anything else.
 
 ### 4.2 regulations.gov rate limits
 
-**The problem.** ~1,000 requests/hour on a keyed account. A single large docket can exceed that in
-one naive crawl, and a 429 storm gets the key throttled harder.
+**The problem.** 1,000 requests/hour on a default registered GET key (confirmed). An elevated key
+reaches 2,000/hr, max two per account, granted case-by-case via the help desk. Unregistered/demo
+tier is far lower. A single large docket can exceed the default in one naive crawl.
+
+> ⚠️ **The conditional-GET assumption did not survive review.** An earlier draft of this spec built
+> its efficiency story on `If-None-Match` and cheap `304`s. **No evidence was found that
+> regulations.gov supports conditional GET or returns ETags**, and no third-party API wrapper
+> examined uses it — they all poll `lastModifiedDate` instead, which is a strong signal that
+> conditional GET either doesn't work or isn't relied on by anyone building against this API. This
+> was not conclusively disproven (primary docs were unreachable during review), so **test it with a
+> live key in phase 1**. If it works, it is a bonus. The design below does not depend on it.
 
 **Mechanism — treat the cache as the source of truth, the API as a delta feed.**
 
-1. **Single-writer fetch queue.** All outbound requests go through one process holding a token
-   bucket at **0.25 req/s** (900/hr, deliberately under the ceiling). No parallel fetchers. There is
-   no code path that bypasses the queue.
-2. **Conditional GET.** Every request carries `If-None-Match` from the stored
-   `document_version.etag`. A `304` costs a request but zero parse, zero embed, zero storage — and
-   is the common case on re-sync.
-3. **Content-hash dedup before parse.** `content_sha256` is computed on raw bytes; if it matches an
-   existing `version_id`, the pipeline stops there. Parsing and embedding are the expensive steps
-   and they never run twice on identical bytes.
-4. **`Retry-After` honored exactly.** On 429, the queue drains and sleeps for the full advertised
-   interval. No exponential-backoff guessing, no retry storm.
-5. **Nightly incremental sync** filtered by `lastModifiedDate > last_successful_sync`, never a full
-   crawl. Full crawls happen once per corpus, at bootstrap, over as many nights as needed.
-6. **The on-disk cache keyed by `(url, etag)` is authoritative.** Re-ingest, re-parse, re-embed, and
-   backfill all read from cache. Changing the parser or the embedding model costs **zero** API
-   requests. This is the mechanism that matters most: it decouples iteration speed from the rate
-   limit entirely.
+1. **Bulk backfill, not API crawl.** The initial historical corpus comes from **govinfo.gov bulk
+   XML** (`govinfo.gov/bulkdata/FR`) — static files, no key, no rate limit, XML from 2000 onward.
+   The rate-limited API is used **only for incremental deltas**. This removes the bootstrap crawl
+   from the rate-limit budget entirely. (Send a proper `Accept` header when walking the bulk tree
+   or it returns 406.)
+2. **Single-writer fetch queue.** All outbound requests go through one process holding a token
+   bucket at **0.25 req/s** (900/hr, deliberately under the ceiling). No code path bypasses it.
+3. **Content-hash dedup before parse.** `content_sha256` on raw bytes; if it matches an existing
+   `version_id`, the pipeline stops. Parsing and embedding never run twice on identical bytes. With
+   no ETag and no version field in the source, **this is the primary change-detection mechanism**,
+   not a backstop.
+4. **`lastModifiedDate` cursor sync**, filtered `> last_successful_sync`. Also the documented
+   workaround for the **5,000-result ceiling** (page size max 250, max depth 20 pages): page to the
+   end, take the last record's `lastModifiedDate`, re-query from there, repeat.
+5. **Normalize the timezone at the boundary.** The `lastModifiedDate` *filter* is interpreted in
+   **US Eastern**; the value *returned* in responses is **UTC**. Feeding a returned value straight
+   back as the next cursor silently skips or duplicates records across a DST boundary. Store UTC
+   (`document_version.last_modified_at`), convert only when building the query string.
+6. **429 backoff that works either way.** Honor `Retry-After` when present; fall back to exponential
+   backoff when absent. Whether this API sends the header is unconfirmed — don't require it.
+7. **Prefer the Federal Register API for rule text.** It needs **no key**, has no published rate
+   limit, and exposes `raw_text_url` and `full_text_xml_url` — structured text rather than
+   regulations.gov's PDF blobs. Its own cap is ~2,000 results per query, so date-partition. Use
+   regulations.gov for dockets, comments, and attachments; use FR for the rule text itself.
+8. **The on-disk cache is authoritative.** Re-ingest, re-parse, re-embed, and backfill all read from
+   cache. Changing the parser or the embedding model costs **zero** API requests. This is the
+   mechanism that matters most — it decouples iteration speed from the rate limit entirely.
 
 ### 4.3 Diarization quality on hearing audio
 
@@ -412,8 +536,22 @@ retrieval before discovering the judge moved.
 
 **Mechanism — pin, and canary the pin.**
 
-1. **Judges pinned to explicit dated model IDs with revision strings.** No aliases, no `-latest`. A
-   judge version bump is a reviewed config commit.
+1. **Judges pinned to explicit model IDs.** No aliases, no `-latest`. A judge change is a reviewed
+   config commit.
+
+   > **There is no revision identifier to record — the model ID *is* the pin.** For the current
+   > model generation the dateless ID (`claude-opus-5`) is canonical and maps to a single fixed
+   > snapshot; weights are never updated under an existing ID. The Models API returns `id`,
+   > `display_name`, `created_at`, `max_input_tokens`, `max_tokens`, and `capabilities` — **no
+   > revision hash, snapshot ID, or checksum anywhere**. An earlier draft of this spec had a
+   > `revision:` field; it was unfillable and has been removed. Record `created_at` from the Models
+   > API instead — it gives a verifiable "this is the release the ID mapped to at pin time" trail
+   > without inventing a field the API doesn't expose.
+   >
+   > Note the limit this leaves: pinning guarantees **weight** stability, not byte-for-byte
+   > determinism. Serving infrastructure — routing, safety classifiers, sampling — can change
+   > independently of the ID. That is precisely why the canary below is load-bearing: it catches
+   > drift the pin structurally cannot prevent.
 2. **Frozen canary set.** 50 `(answer, human_label)` pairs, labeled once, never regenerated. Every
    eval run re-scores all 50 **before** scoring anything else.
 3. **Canary failure is an infrastructure error, not a result.** If judge/human agreement on the
@@ -438,17 +576,16 @@ than by argument.
 version: 1
 
 judges:
-  # Pinned to dated IDs with revisions. NEVER an alias — see §4.4.
-  # The revision strings below are PLACEHOLDERS. Replace with the actual
-  # revision returned by the provider at pin time; do not ship these values.
+  # The model ID IS the pin — there is no revision field to fill (§4.4).
+  # created_at is recorded from GET /v1/models/{id} at pin time, as provenance.
+  # NO temperature: it is rejected with a 400 on this model generation.
+  # Determinism comes from the prompt and the canary gate, not a sampling knob.
   primary:
     model_id: claude-opus-5
-    revision: "REPLACE_ME"
-    temperature: 0.0
+    created_at: null          # populate from the Models API when pinning
   secondary:
     model_id: claude-sonnet-5
-    revision: "REPLACE_ME"
-    temperature: 0.0
+    created_at: null
   on_disagreement: escalate_to_human   # never: average
 
 canary:
@@ -518,25 +655,33 @@ label-matching and structurally immune to §4.4. Only `citation_precision` and
 The claim is that the architecture transfers unchanged across corpora with the versioned +
 visually-complex + citations-matter combination. What follows is what makes that checkable.
 
-| | regulations.gov | ClinicalTrials.gov v2 | NTSB reports | Municipal budgets |
-|---|---|---|---|---|
-| **Version identity** | FR doc number + content hash | `versionHolder` + study record version (genuine history) | Preliminary → factual → final report | Proposed → adopted → amended, by fiscal year |
-| **Version quality** | Good — NPRM/final chain is explicit | **Best** — real per-field version history | Weak — few versions per accident | Good — annual, with mid-year amendments |
-| **Visual complexity** | High — cost tables, regulatory text | Low-moderate — mostly structured JSON | High — diagrams, factual tables | **Highest** — dense multi-column tables |
-| **Ingest adapter** | REST + PDF render | REST, JSON-native | Scrape + PDF render | Per-jurisdiction scrape (no uniform API) |
-| **Rate profile** | ~1k req/hr — **tightest** | Generous | Polite crawl | Polite crawl, per-site |
-| **Audio available** | Yes (hearings) | No | Yes (CVR transcripts, already text) | Yes (council meetings) |
+| | regulations.gov + FR | ClinicalTrials.gov v2 | NTSB reports | Municipal budgets | **eCFR** |
+|---|---|---|---|---|---|
+| **Version identity** | Content hash per document; NPRM↔final is a *derived edge* (§2.3), not a version | Record versions exist — **but web-only** | Preliminary → factual → final | Proposed → adopted → amended, by FY | Point-in-time CFR section snapshots |
+| **Version quality** | Moderate — in-place corrections only | **Web UI: excellent. API: none.** | Weak | Good — annual | **Best available via API** |
+| **Visual complexity** | High — cost tables, rule text | Low — structured JSON | High — diagrams, tables | **Highest** — multi-column tables | Low — codified text |
+| **Ingest adapter** | Bulk XML + REST delta | REST, JSON-native | Scrape + PDF render | Per-jurisdiction scrape | REST |
+| **Rate profile** | 1k req/hr keyed — **tightest** | ~50 req/min | Polite crawl | Polite crawl | Unauthenticated |
+| **Audio** | Yes (hearings) | No | Yes (CVR, already text) | Yes (council meetings) | No |
 
-**Changes on swap:** the ingest adapter, the `document.doc_type` enum values, the version-identity
-derivation, and the rate-limit profile. One module, one enum, two constants.
+> ⚠️ **The ClinicalTrials.gov claim in the earlier draft was wrong.** It was listed as the
+> *best* version-history corpus. The **Record History** feature is real and well-built — but it is
+> **website-only and not exposed through the v2 Data API**. There is no `/studies/{nctId}/history`
+> endpoint (`/version` returns the *API's* version, not a study's). Getting that history means
+> scraping `?tab=history` HTML — fragile, and worth a terms-of-service check. As the
+> "lowest-risk swap because it has real version history," it does not hold up.
 
-**Does not change:** the entire data model (§2), the full agent graph (§3), both retrievers (§3.3),
-the quantization strategy (§4.1), the diff precomputation (§2.8), and the whole eval harness (§5)
-minus its data files.
+**eCFR is the corpus that actually has API-accessible version history** — its versioner endpoint
+returns point-in-time snapshots of CFR sections, unauthenticated. It is the weakest on visual
+complexity, so it exercises the versioning half of the thesis and not the visual half. **No single
+candidate corpus scores well on both axes at once**, which is worth stating plainly rather than
+implying one does.
 
-ClinicalTrials.gov v2 is the lowest-risk swap — real version history and no rate-limit pressure — at
-the cost of the visual-complexity dimension, which weakens the case for the §4.1 machinery.
-Municipal budgets are the inverse: the strongest visual case, the worst ingest story.
+**Changes on swap:** the ingest adapter, the `doc_type` enum, the version-identity derivation, and
+the rate-limit profile.
+
+**Does not change:** the data model (§2), the agent graph (§3), both retrievers (§3.3), the
+quantization strategy (§4.1), diff precomputation (§2.8), and the eval harness (§5) minus data files.
 
 ---
 
@@ -546,12 +691,13 @@ Vertical slice first. Each phase produces something measurable before the next b
 
 | # | Phase | Ships | Done when |
 |---|---|---|---|
-| 1 | **Ingest one docket** | Fetch queue + token bucket (§4.2), cache, `document` / `document_version` / `page` / `block` populated for a single docket | Re-running ingest makes zero API calls and produces zero new versions |
+| 0 | **Probe the API** | A throwaway script against a live key: does it return ETag / honor `If-None-Match`? does 429 carry `Retry-After`? is `objectId` stable? | The three open questions in §4.2 are answered from observed responses, and §4.2 is amended to match |
+| 1 | **Ingest one docket** | Fetch queue + token bucket (§4.2), cache, `document` / `document_version` / `page` / `block` populated for a single docket | Re-running ingest produces zero new versions, and the second run's request count matches what phase 0 established is achievable |
 | 2 | **Text retrieval** | `HybridTextRetriever`, `chunk_embedding`, BM25 | Retrieves relevant pages for hand-written queries |
 | 3 | **Minimal graph** | `VersionResolver` → `Retriever` → `Reader` → `Synthesizer`, anchors enforced | End-to-end answer with working citations |
 | 4 | **Eval harness** | §5 config, all four datasets, canary frozen | Real numbers on the phase-3 system; canary gate demonstrably aborts on a deliberately swapped judge |
 | 5 | **`CitationVerifier`** | §3.7 | `citation_precision` measurably improves over phase 4 |
-| 6 | **Multi-vector path** | `VisualMultiVectorRetriever`, binary quantization, pooled first stage | `retrieval_recall@10` beats phase 2 by enough to justify the storage in §4.1's table |
+| 6 | **Multi-vector path** *(needs a GPU)* | `VisualMultiVectorRetriever`, binary quantization, 38-vector pooled first stage | `retrieval_recall@10` beats phase 2 by enough to justify the storage in §4.1's table |
 | 7 | **Diff precomputation** | `diff` table, `DiffAnalyst` | `diff_completeness` ≥ 0.90 |
 | 8 | *(stretch)* **Hearing audio** | `hearing_segment` ingest, degradation rule §4.3 | Diarization error rate measured on real audio, not assumed |
 
